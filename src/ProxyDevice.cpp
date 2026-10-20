@@ -230,6 +230,7 @@ ProxyDevice::~ProxyDevice() {
 
   // Signal both the producer and consumer to stop accessing the ring buffer.
   targetIORunning_.store(false, std::memory_order_release);
+  targetIOPreroll_.store(false, std::memory_order_release);
 
   if (ioProcID_ != nullptr) {
     // AudioDeviceStop is synchronous -- after it returns the IOProc is
@@ -457,6 +458,7 @@ OSStatus ProxyDevice::OnStartIO() {
   auto tracer = ProxyAudio::Tracer::FromTracer(GetContext()->Tracer);
   tracer->Message(Tracer::Info, "ProxyDevice::OnStartIO() Starting I/O");
   targetIORunning_.store(false, std::memory_order_release);
+  targetIOPreroll_.store(false, std::memory_order_release);
 
   // Determine the output stream format so we know the channel layout.
   auto outputStream = GetStreamByIndex(aspl::Direction::Output, 0);
@@ -531,6 +533,7 @@ OSStatus ProxyDevice::OnStartIO() {
 
   // Make the ring visible before starting the target: AudioDeviceStart may
   // invoke TargetIOProc before it returns.
+  targetIOPreroll_.store(true, std::memory_order_release);
   targetIORunning_.store(true, std::memory_order_release);
 
   // AudioDeviceStart() can block while the target I/O is active. Calling it
@@ -559,6 +562,7 @@ OSStatus ProxyDevice::OnStartIO() {
       if (self->targetIOGeneration_.load(std::memory_order_acquire) ==
           generation) {
         self->targetIORunning_.store(false, std::memory_order_release);
+        self->targetIOPreroll_.store(false, std::memory_order_release);
       }
       return;
     }
@@ -582,6 +586,7 @@ void ProxyDevice::OnStopIO() {
 
   // Signal both the producer and consumer to stop accessing the ring buffer.
   targetIORunning_.store(false, std::memory_order_release);
+  targetIOPreroll_.store(false, std::memory_order_release);
   targetIOGeneration_.fetch_add(1, std::memory_order_acq_rel);
 
   if (ioProcID_ != nullptr) {
@@ -669,6 +674,21 @@ OSStatus ProxyDevice::WillDoIOOperationImpl(UInt32 clientID,
   }
 }
 
+OSStatus ProxyDevice::EndIOOperationImpl(
+    UInt32 clientID,
+    UInt32 operationID,
+    UInt32 ioBufferFrameSize,
+    const AudioServerPlugInIOCycleInfo* ioCycleInfo) {
+  const OSStatus status = aspl::Device::EndIOOperationImpl(
+      clientID, operationID, ioBufferFrameSize, ioCycleInfo);
+
+  if (status == noErr) {
+    targetIOPreroll_.exchange(false, std::memory_order_acq_rel);
+  }
+
+  return status;
+}
+
 // ---------------------------------------------------------------------------
 // IORequestHandler: buffer incoming mixed audio for the target device
 // ---------------------------------------------------------------------------
@@ -745,8 +765,10 @@ OSStatus ProxyDevice::TargetIOProc(AudioObjectID inDevice,
   // AudioTimeStamps belong to the target timebase, so use the local host clock.
   const UInt64 readHostTime = CurrentHostTime();
 
-  // Track ring fill extremes before we read anything, for diagnostics.
-  {
+  const bool isPreroll =
+      self->targetIOPreroll_.load(std::memory_order_acquire);
+  // Track ring fill extremes before reading, for diagnostics.
+  if (!isPreroll) {
     const size_t fillBefore = self->ringBuffer_->GetCount();
     if (fillBefore < self->ringFillMin_)
       self->ringFillMin_ = fillBefore;
@@ -754,21 +776,26 @@ OSStatus ProxyDevice::TargetIOProc(AudioObjectID inDevice,
       self->ringFillMax_ = fillBefore;
   }
 
-  // Fill every output buffer from the ring buffer. If an underrun occurs,
-  // pad the remainder with silence.
+  // Fill every output buffer with silence during preroll. The proxy clock
+  // still advances below so HAL sees timestamps for these initial buffers.
+  // During normal streaming, read buffered audio and pad underruns with zero.
   UInt32 underrunSamplesThisCall = 0;
   UInt64 framesReadThisCall = 0;
   for (UInt32 i = 0; i < outOutputData->mNumberBuffers; i++) {
     auto& buf = outOutputData->mBuffers[i];
-    auto* dest = static_cast<Float32*>(buf.mData);
     const UInt32 samplesNeeded = buf.mDataByteSize / sizeof(Float32);
-    const size_t samplesRead = self->ringBuffer_->Read(dest, samplesNeeded);
+    if (isPreroll) {
+      memset(buf.mData, 0, buf.mDataByteSize);
+    } else {
+      auto* dest = static_cast<Float32*>(buf.mData);
+      const size_t samplesRead = self->ringBuffer_->Read(dest, samplesNeeded);
 
-    if (samplesRead < samplesNeeded) {
-      // Underrun -- pad the rest with silence.
-      memset(dest + samplesRead, 0,
-             (samplesNeeded - samplesRead) * sizeof(Float32));
-      underrunSamplesThisCall += samplesNeeded - samplesRead;
+      if (samplesRead < samplesNeeded) {
+        // Underrun -- pad the remainder with silence.
+        memset(dest + samplesRead, 0,
+               (samplesNeeded - samplesRead) * sizeof(Float32));
+        underrunSamplesThisCall += samplesNeeded - samplesRead;
+      }
     }
 
     framesReadThisCall += samplesNeeded / self->outputChannelsPerFrame_;

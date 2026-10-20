@@ -110,6 +110,13 @@ class ProxyDevice : public ProxyObject<ProxyDevice>,
                                  Boolean* outWillDo,
                                  Boolean* outWillDoInPlace) override;
 
+  // End startup preroll after HAL completes its first proxy I/O cycle.
+  OSStatus EndIOOperationImpl(
+      UInt32 clientID,
+      UInt32 operationID,
+      UInt32 ioBufferFrameSize,
+      const AudioServerPlugInIOCycleInfo* ioCycleInfo) override;
+
  protected:
   // Adds all streams from the target device to the proxy device
   // as proxy streams.
@@ -156,6 +163,9 @@ class ProxyDevice : public ProxyObject<ProxyDevice>,
   // Whether the target device IOProc is actively streaming. Checked by both
   // the producer and consumer to gate ring buffer access.
   std::atomic<bool> targetIORunning_{false};
+
+  // Target callbacks emit silence until the first proxy I/O cycle completes.
+  std::atomic<bool> targetIOPreroll_{false};
 
   // Identifies the active target-I/O session. A delayed AudioDeviceStart()
   // result from an old session must not change the state of a new one.
