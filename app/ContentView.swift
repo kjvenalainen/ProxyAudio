@@ -1,46 +1,75 @@
 import SwiftUI
-import CoreAudio
+import os
+
+private let managerLogger = Logger(
+    subsystem: "com.TapTurtle.ProxyAudio",
+    category: "manager"
+)
+
+private enum DriverOperation: String {
+    case install
+    case update
+    case uninstall
+
+    var progressMessage: String {
+        switch self {
+        case .install: return "Installing driver…"
+        case .update: return "Updating driver…"
+        case .uninstall: return "Removing driver…"
+        }
+    }
+}
 
 struct ContentView: View {
     @State private var driverDetected = false
     @State private var installedDriverVersion: String?
-    @State private var liveDriverStatus: DriverLiveStatus?
     @State private var hasChecked = false
-    @State private var isProcessing = false
+    @State private var processingOperation: DriverOperation?
     @State private var errorMessage: String?
     @State private var showUninstallConfirm = false
 
     private let halPath = "/Library/Audio/Plug-Ins/HAL/ProxyAudio.driver"
-    private let driverBundleIdentifier = "com.TapTurtle.ProxyAudio"
+
+    private var isProcessing: Bool { processingOperation != nil }
 
     var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "speaker.wave.3")
-                .font(.system(size: 48))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 12) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
 
-            Text("ProxyAudio")
-                .font(.title.bold())
-            Text("Virtual Audio Driver")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-
-            Divider()
-                .padding(.horizontal, 40)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Proxy Audio")
+                        .font(.title2.bold())
+                    Text("Virtual audio driver")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("App version \(appVersion ?? "Unknown")")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
 
             if !hasChecked || isProcessing {
-                ProgressView()
-                    .controlSize(.small)
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(processingOperation?.progressMessage ?? "Checking driver…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
             } else {
                 statusView
             }
-
-            Text(driverVersionText)
-                .font(.caption)
-                .foregroundStyle(.tertiary)
         }
-        .padding(32)
-        .frame(width: 400)
+        .padding(24)
+        .frame(width: 360)
         .task { refreshStatus() }
         .alert("Error", isPresented: showErrorBinding) {
             Button("OK") { errorMessage = nil }
@@ -51,39 +80,60 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) {}
             Button("Uninstall", role: .destructive) { performUninstall() }
         } message: {
-            Text("This will remove the ProxyAudio driver and restart the audio system.")
+            Text("This will remove the Proxy Audio driver and restart the audio system.")
         }
     }
 
-    @ViewBuilder
     private var statusView: some View {
-        if driverDetected {
-            VStack(spacing: 12) {
-                Label(driverStatusTitle, systemImage: "checkmark.circle.fill")
-                    .font(.headline)
-                    .foregroundStyle(.green)
-
-                Text(driverStatusDetail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Button("Uninstall Driver") { showUninstallConfirm = true }
-                    .controlSize(.large)
-
-                Button("Reinstall Driver") { performReinstall() }
-                    .font(.caption)
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: driverDetected ? "checkmark.circle.fill" : "minus.circle")
+                    .font(.title2)
+                    .foregroundStyle(driverDetected ? .green : .secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(driverDetected ? "Driver installed" : "Driver not installed")
+                        .font(.headline)
+                    if let installedDriverVersion {
+                        Text("Version \(installedDriverVersion)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
             }
-        } else {
-            VStack(spacing: 12) {
-                Label("Driver Not Installed", systemImage: "xmark.circle.fill")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
 
-                Button("Install Driver") { performInstall() }
-                    .controlSize(.large)
-                    .buttonStyle(.borderedProminent)
+            if !driverDetected {
+                Button("Install Driver") {
+                    performInstall()
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity)
+                .disabled(isProcessing || appVersion == nil || bundledDriverURL == nil)
+            } else if updateAvailable {
+                Button("Update Driver") {
+                    performInstall()
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .frame(maxWidth: .infinity)
+                .disabled(isProcessing)
+            } else {
+                Label(versionStatusMessage, systemImage: versionStatusIcon)
+                    .font(.subheadline)
+                    .foregroundStyle(versionStatusColor)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+
+            if driverDetected {
+                Button("Uninstall Driver", role: .destructive) {
+                    showUninstallConfirm = true
+                }
+                .frame(maxWidth: .infinity)
+                .disabled(isProcessing)
             }
         }
     }
@@ -92,193 +142,171 @@ struct ContentView: View {
         Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
     }
 
-    private var driverStatusTitle: String {
-        liveDriverStatus == nil ? "Driver Installed" : "Driver Active"
+    private var updateAvailable: Bool {
+        guard let appVersion,
+              let installedDriverVersion,
+              let comparison = compareVersions(appVersion, installedDriverVersion) else {
+            return false
+        }
+        return comparison == .orderedDescending
     }
 
-    private var driverStatusDetail: String {
-        guard let liveDriverStatus else {
-            return "Installed, but CoreAudio has not activated it yet."
+    private var versionStatusMessage: String {
+        guard let installedDriverVersion else { return "Driver version unavailable" }
+        guard let appVersion,
+              let comparison = compareVersions(appVersion, installedDriverVersion) else {
+            return "Could not compare driver versions"
         }
-        return "CoreAudio is responding (build \(liveDriverStatus.buildVersion))."
+        if comparison == .orderedSame { return "Driver is up to date" }
+        if comparison == .orderedAscending { return "Installed driver is newer than this app" }
+        return "Update available: version \(appVersion)"
     }
 
-    private var driverVersionText: String {
-        if let liveDriverStatus {
-            return "Driver version \(liveDriverStatus.driverVersion)"
-        }
-        if let installedDriverVersion {
-            return "Installed version \(installedDriverVersion)"
-        }
-        return "Driver version —"
+    private var versionStatusIcon: String {
+        updateAvailable ? "arrow.down.circle" : "checkmark.circle"
+    }
+
+    private var versionStatusColor: Color {
+        updateAvailable ? .orange : .secondary
+    }
+
+    private var appVersion: String? {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+
+    private var bundledDriverURL: URL? {
+        guard let resourceURL = Bundle.main.resourceURL else { return nil }
+        let driverURL = resourceURL.appendingPathComponent("ProxyAudio.driver", isDirectory: true)
+        return FileManager.default.fileExists(atPath: driverURL.path) ? driverURL : nil
     }
 
     private func refreshStatus() {
         installedDriverVersion = installedProxyAudioDriverVersion(at: halPath)
         driverDetected = installedDriverVersion != nil
-        liveDriverStatus = readLiveProxyAudioDriverStatus(
-            bundleIdentifier: driverBundleIdentifier
-        )
         hasChecked = true
+        managerLogger.info(
+            "Refreshed driver status: installed=\(self.driverDetected, privacy: .public), installedVersion=\(self.installedDriverVersion ?? "unknown", privacy: .public), appVersion=\(self.appVersion ?? "unknown", privacy: .public)"
+        )
     }
 
     private func performInstall() {
-        guard let source = Bundle.main.path(forResource: "ProxyAudio", ofType: "driver") else {
+        guard appVersion != nil else {
+            errorMessage = "The app version could not be read. Rebuild the app before installing."
+            return
+        }
+        guard let source = bundledDriverURL?.path else {
             errorMessage = "Driver bundle not found in app resources."
             return
         }
-        isProcessing = true
+        let operation: DriverOperation = driverDetected ? .update : .install
+        processingOperation = operation
         let cmds = [
-            // Stop CoreAudio before replacing the bundle. Reusing an inode
-            // belonging to a loaded signed bundle can leave a stale code-sign
-            // association and prevent the updated driver from loading.
-            "(killall -9 coreaudiod 2>/dev/null || true)",
-            "rm -rf \(shellQuote(halPath))",
-            "cp -R \(shellQuote(source)) \(shellQuote(halPath))",
-            "chown -R root:wheel \(shellQuote(halPath))",
-            "(killall -9 coreaudiod 2>/dev/null || true)"
+            "/usr/bin/codesign --verify --strict \(shellQuote(source)) || { echo 'The bundled driver signature is invalid.'; exit 1; }",
+            "(/usr/bin/codesign -dv --verbose=4 \(shellQuote(source)) 2>&1 | /usr/bin/grep -q '^Authority=') || { echo 'The bundled driver has no certificate-backed CMS signature. Renew the Apple Development certificate, rebuild the driver, and rebuild the app.'; exit 1; }",
+            "rm -rf \(shellQuote(halPath)) || { echo 'Could not remove the existing driver bundle.'; exit 1; }",
+            "cp -R \(shellQuote(source)) \(shellQuote(halPath)) || { echo 'Could not copy the driver into the system audio plug-ins folder.'; exit 1; }",
+            "chown -R root:wheel \(shellQuote(halPath)) || { echo 'Could not set driver ownership.'; exit 1; }",
+            "test -d \(shellQuote(halPath)) || { echo 'The driver bundle was not installed.'; exit 1; }"
         ].joined(separator: " && ")
-        runPrivileged(cmds)
+        runPrivileged(cmds, operation: operation)
     }
 
     private func performUninstall() {
-        isProcessing = true
+        processingOperation = .uninstall
         let cmds = [
-            "(killall -9 coreaudiod 2>/dev/null || true)",
-            "rm -rf \(shellQuote(halPath))",
-            "(killall -9 coreaudiod 2>/dev/null || true)"
+            "rm -rf \(shellQuote(halPath)) || { echo 'Could not remove the driver bundle.'; exit 1; }",
+            "test ! -e \(shellQuote(halPath)) || { echo 'The driver bundle is still present after removal.'; exit 1; }"
         ].joined(separator: " && ")
-        runPrivileged(cmds)
+        runPrivileged(cmds, operation: .uninstall)
     }
 
-    private func performReinstall() {
-        performInstall()
-    }
-
-    private func runPrivileged(_ command: String) {
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let source = "do shell script \"\(escaped)\" with administrator privileges"
-        var error: NSDictionary?
-        guard let script = NSAppleScript(source: source) else {
-            isProcessing = false
-            errorMessage = "Could not prepare the privileged installation command."
-            return
-        }
-        script.executeAndReturnError(&error)
-
-        if let error = error {
-            let msg = error[NSAppleScript.errorMessage] as? String ?? "Unknown error"
-            if !msg.contains("canceled") && !msg.contains("cancelled") {
-                errorMessage = msg
+    private func runPrivileged(_ command: String, operation: DriverOperation) {
+        managerLogger.info("Starting privileged driver operation: \(operation.rawValue, privacy: .public)")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let prompt = "Proxy Audio needs administrator access to \(operation.rawValue) the driver."
+            var outputPointer: UnsafeMutablePointer<CChar>?
+            let status = command.withCString { commandPointer in
+                prompt.withCString { promptPointer in
+                    proxyAudioRunPrivileged(commandPointer, promptPointer, &outputPointer)
+                }
             }
-        }
+            let output = outputPointer.map { String(cString: $0) } ?? ""
+            if let outputPointer { free(outputPointer) }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            isProcessing = false
-            refreshStatus()
+            if status == 0 {
+                if !output.isEmpty {
+                    managerLogger.info("Privileged driver operation output: \(output, privacy: .public)")
+                }
+                managerLogger.info("Privileged driver operation completed: \(operation.rawValue, privacy: .public)")
+            } else if status == 1 {
+                managerLogger.info("Privileged driver operation canceled: \(operation.rawValue, privacy: .public)")
+            } else {
+                let message = output.isEmpty
+                    ? "The privileged operation could not complete. Please try again."
+                    : output
+                managerLogger.error(
+                    "Privileged driver operation failed: \(operation.rawValue, privacy: .public): \(message, privacy: .public)"
+                )
+                DispatchQueue.main.async { errorMessage = message }
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                processingOperation = nil
+                refreshStatus()
+            }
         }
     }
 
     // Quote one argument for the POSIX shell used by `do shell script`.
-    // The embedded driver path can contain spaces or apostrophes when the app
-    // is launched from an arbitrary folder, so interpolation without this
-    // quoting would both fail and permit command injection as administrator.
     private func shellQuote(_ argument: String) -> String {
         "'\(argument.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 }
 
-private struct DriverLiveStatus {
-    let driverVersion: String
-    let buildVersion: String
-}
-
-private let driverStatusProperty: AudioObjectPropertySelector = 0x5652534E // 'VRSN'
-private let driverStatusSchemaVersion = 1
-private let driverStatusProtocolVersion = 1
+@_silgen_name("proxy_audio_run_privileged")
+private func proxyAudioRunPrivileged(
+    _ command: UnsafePointer<CChar>,
+    _ prompt: UnsafePointer<CChar>,
+    _ output: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+) -> Int32
 
 private func installedProxyAudioDriverVersion(at path: String) -> String? {
-    guard let bundle = Bundle(path: path),
-          bundle.bundleIdentifier == "com.TapTurtle.ProxyAudio",
-          let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+    let infoPlistURL = URL(fileURLWithPath: path, isDirectory: true)
+        .appendingPathComponent("Contents/Info.plist")
+    guard FileManager.default.fileExists(atPath: path),
+          let infoPlistData = try? Data(contentsOf: infoPlistURL),
+          let propertyList = try? PropertyListSerialization.propertyList(
+              from: infoPlistData,
+              options: [],
+              format: nil
+          ),
+          let info = propertyList as? [String: Any],
+          info["CFBundleIdentifier"] as? String == "com.TapTurtle.ProxyAudio",
+          let version = info["CFBundleShortVersionString"] as? String,
           !version.isEmpty else {
         return nil
     }
     return version
 }
 
-private func readLiveProxyAudioDriverStatus(bundleIdentifier: String) -> DriverLiveStatus? {
-    guard let pluginID = audioPluginID(bundleIdentifier: bundleIdentifier) else {
-        return nil
-    }
-
-    var propertyAddress = AudioObjectPropertyAddress(
-        mSelector: driverStatusProperty,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-
-    var dictionary: Unmanaged<CFDictionary>?
-    var dataSize = UInt32(MemoryLayout<Unmanaged<CFDictionary>?>.size)
-    let status = AudioObjectGetPropertyData(
-        pluginID,
-        &propertyAddress,
-        0, nil,
-        &dataSize,
-        &dictionary
-    )
-    guard status == noErr,
-          let dictionary,
-          let values = dictionary.takeRetainedValue() as NSDictionary as? [String: Any],
-          let schemaVersion = values["schemaVersion"] as? NSNumber,
-          schemaVersion.intValue == driverStatusSchemaVersion,
-          let protocolVersion = values["protocolVersion"] as? NSNumber,
-          protocolVersion.intValue == driverStatusProtocolVersion,
-          values["bundleIdentifier"] as? String == bundleIdentifier,
-          values["state"] as? String == "ready",
-          values["live"] as? Bool == true,
-          let driverVersion = values["driverVersion"] as? String,
-          let buildVersion = values["buildVersion"] as? String,
-          !driverVersion.isEmpty,
-          !buildVersion.isEmpty else {
-        return nil
-    }
-
-    return DriverLiveStatus(driverVersion: driverVersion, buildVersion: buildVersion)
-}
-
-private func audioPluginID(bundleIdentifier: String) -> AudioObjectID? {
-    var propertyAddress = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyPlugInForBundleID,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    var inputBundleIdentifier = bundleIdentifier as CFString
-    var pluginID = AudioObjectID(kAudioObjectUnknown)
-
-    let status: OSStatus = withUnsafeMutablePointer(to: &inputBundleIdentifier) { inputPointer in
-        withUnsafeMutablePointer(to: &pluginID) { outputPointer in
-            var translation = AudioValueTranslation(
-                mInputData: inputPointer,
-                mInputDataSize: UInt32(MemoryLayout<CFString>.size),
-                mOutputData: outputPointer,
-                mOutputDataSize: UInt32(MemoryLayout<AudioObjectID>.size)
-            )
-            var dataSize = UInt32(MemoryLayout<AudioValueTranslation>.size)
-            return AudioObjectGetPropertyData(
-                AudioObjectID(kAudioObjectSystemObject),
-                &propertyAddress,
-                0, nil,
-                &dataSize,
-                &translation
-            )
+private func compareVersions(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+    func components(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var values: [Int] = []
+        for part in parts {
+            guard let value = Int(part), value >= 0 else { return nil }
+            values.append(value)
         }
+        return values
     }
 
-    guard status == noErr,
-          pluginID != AudioObjectID(kAudioObjectUnknown) else {
-        return nil
+    guard let left = components(lhs), let right = components(rhs) else { return nil }
+    for index in 0..<max(left.count, right.count) {
+        let leftPart = index < left.count ? left[index] : 0
+        let rightPart = index < right.count ? right[index] : 0
+        if leftPart < rightPart { return .orderedAscending }
+        if leftPart > rightPart { return .orderedDescending }
     }
-    return pluginID
+    return .orderedSame
 }

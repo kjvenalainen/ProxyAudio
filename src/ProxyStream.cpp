@@ -4,8 +4,11 @@
 #include "ProxyStream.hpp"
 
 #include "CommonProperties.hpp"
+#include "Dispatch.hpp"
 #include "Error.hpp"
 #include "Tracer.hpp"
+
+#include <chrono>
 
 namespace ProxyAudio {
 
@@ -13,13 +16,19 @@ aspl::StreamParameters ProxyStream::GetParameters(
     const AudioObjectID targetStreamID,
     std::shared_ptr<const aspl::Context> context) {
   try {
-    // Direction, starting channel, and format, latency.
-    aspl::StreamParameters parameters{
-        .Direction = GetDirectionProperty(targetStreamID),
-        .StartingChannel = GetStartingChannelProperty(targetStreamID),
-        .Format = GetFormatProperty(targetStreamID),
-        .Latency = GetLatencyProperty(targetStreamID),
-    };
+    // Target stream property calls are synchronous CoreAudio calls. Keep the
+    // entire snapshot bounded because this path also runs during a HAL
+    // configuration change.
+    const auto parameters = RunWithTimeout(
+        [targetStreamID]() {
+          return aspl::StreamParameters{
+              .Direction = GetDirectionProperty(targetStreamID),
+              .StartingChannel = GetStartingChannelProperty(targetStreamID),
+              .Format = GetFormatProperty(targetStreamID),
+              .Latency = GetLatencyProperty(targetStreamID),
+          };
+        },
+        std::chrono::milliseconds(500));
 
     ProxyAudio::Tracer::FromTracer(context->Tracer)
         ->Message(
@@ -37,7 +46,7 @@ aspl::StreamParameters ProxyStream::GetParameters(
   } catch (const OSStatusError& e) {
     ProxyAudio::Tracer::FromTracer(context->Tracer)
         ->Message(
-            ProxyAudio::Tracer::Info,
+            ProxyAudio::Tracer::Error,
             "ProxyStream:GetParameters() Failed to get target parameters: "
             "%s",
             e.what());
@@ -59,17 +68,7 @@ ProxyStream::ProxyStream(const AudioObjectID targetObjectID,
                 targetObjectID);
 }
 
-OSStatus ProxyStream::RefreshFromTarget() {
-  const auto parameters = GetParameters(GetTargetObjectID(), GetContext());
-
-  // Direction and starting channel are immutable Stream parameters. A change
-  // to either means this is no longer the same stream topology and the device
-  // must rebuild its proxy streams instead.
-  if (parameters.Direction != GetDirection() ||
-      parameters.StartingChannel != GetStartingChannel()) {
-    return kAudioHardwareUnsupportedOperationError;
-  }
-
+OSStatus ProxyStream::ApplyParameters(const aspl::StreamParameters& parameters) {
   auto status = SetLatencyImpl(parameters.Latency);
   if (status != noErr) {
     return status;

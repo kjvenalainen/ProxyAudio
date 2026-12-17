@@ -14,7 +14,9 @@
 #include <exception>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "AudioObjectUtils.hpp"
 #include "CFUtils.hpp"
@@ -44,6 +46,7 @@ constexpr char DriverStatusStorageKey[] =
     "com.tapturtle.proxyaudio.driver-status.v1";
 constexpr SInt64 DriverStatusSchemaVersion = 1;
 constexpr SInt64 DriverStatusProtocolVersion = 1;
+constexpr auto DeviceCreationTimeout = std::chrono::seconds(5);
 
 class DriverStatus {
  public:
@@ -168,8 +171,7 @@ class DriverHandler : public aspl::DriverRequestHandler {
       : context_(context),
         plugin_(plugin),
         storage_(storage),
-        driverStatus_(driverStatus),
-        onSystemAudioDevicesChanged_() {}
+        driverStatus_(driverStatus) {}
 
   // Invoked when HAL performs asynchrnous initialization.
   OSStatus OnInitialize() override {
@@ -183,30 +185,59 @@ class DriverHandler : public aspl::DriverRequestHandler {
       }
     }
 
-    // Listen before the first scan so that a device change while the initial
-    // reconciliation is queued is coalesced into a follow-up scan instead of
-    // being silently lost.
-    onSystemAudioDevicesChanged_ =
-        std::make_unique<ProxyAudio::PropertyChangedNotifier>(
-            kAudioObjectSystemObject, context_,
-            AudioObjectPropertyAddress{
-                kAudioHardwarePropertyDevices,
-                kAudioObjectPropertyScopeGlobal,
-                kAudioObjectPropertyElementMain,
-            },
-            [context = context_, plugin = plugin_,
-             state = reconciliationState_]() {
-              ScheduleDeviceReconciliation(context, plugin, state);
-            });
-
-    // HAL holds internal locks while this method executes; do the potentially
-    // slow hardware enumeration and device creation on a worker queue.
-    ScheduleDeviceReconciliation(context_, plugin_, reconciliationState_);
+    // Listener registration and discovery are synchronous CoreAudio calls.
+    // Keep them off this callback because HAL holds internal locks here.
+    const auto context = context_;
+    const auto plugin = plugin_;
+    const auto reconciliationState = reconciliationState_;
+    const auto listenerState = listenerState_;
+    ProxyAudio::DispatchAsync(^() {
+      try {
+        std::weak_ptr<SystemDeviceListenerState> weakListenerState =
+            listenerState;
+        auto notifier =
+            std::make_unique<ProxyAudio::PropertyChangedNotifier>(
+                kAudioObjectSystemObject, context,
+                AudioObjectPropertyAddress{
+                    kAudioHardwarePropertyDevices,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain,
+                },
+                [context, plugin, reconciliationState,
+                 weakListenerState]() {
+                  if (weakListenerState.lock()) {
+                    ScheduleDeviceReconciliation(context, plugin,
+                                                 reconciliationState);
+                  }
+                });
+        {
+          std::lock_guard lock(listenerState->mutex);
+          listenerState->notifier = std::move(notifier);
+        }
+      } catch (const std::exception& e) {
+        ProxyAudio::Tracer::FromTracer(context->Tracer)
+            ->Message(ProxyAudio::Tracer::Error,
+                      "DriverHandler:OnInitialize() Failed to register "
+                      "device-list listener: %s",
+                      e.what());
+      } catch (...) {
+        ProxyAudio::Tracer::FromTracer(context->Tracer)
+            ->Message(ProxyAudio::Tracer::Error,
+                      "DriverHandler:OnInitialize() Failed to register "
+                      "device-list listener");
+      }
+      ScheduleDeviceReconciliation(context, plugin, reconciliationState);
+    });
 
     return kAudioHardwareNoError;
   }
 
  private:
+  struct SystemDeviceListenerState {
+    std::mutex mutex;
+    std::unique_ptr<ProxyAudio::PropertyChangedNotifier> notifier;
+  };
+
   struct DeviceReconciliationState {
     std::atomic<bool> isRunning{false};
     std::atomic<bool> rescanRequested{false};
@@ -225,29 +256,36 @@ class DriverHandler : public aspl::DriverRequestHandler {
       return;
     }
 
+    // These parameters are references. Copy the shared pointers into local
+    // values before creating the dispatch block so the queued work does not
+    // retain references to this stack frame.
+    const auto contextCopy = context;
+    const auto pluginCopy = plugin;
+    const auto stateCopy = state;
     ProxyAudio::DispatchAsync(^() {
       try {
-        AddDevices(context, plugin);
+        AddDevices(contextCopy, pluginCopy);
       } catch (const std::exception& e) {
-        ProxyAudio::Tracer::FromTracer(context->Tracer)
+        ProxyAudio::Tracer::FromTracer(contextCopy->Tracer)
             ->Message(ProxyAudio::Tracer::Error,
                       "DriverHandler:ScheduleDeviceReconciliation() "
                       "unexpected failure: %s",
                       e.what());
       } catch (...) {
-        ProxyAudio::Tracer::FromTracer(context->Tracer)
+        ProxyAudio::Tracer::FromTracer(contextCopy->Tracer)
             ->Message(ProxyAudio::Tracer::Error,
                       "DriverHandler:ScheduleDeviceReconciliation() "
                       "unknown failure");
       }
 
-      state->isRunning.store(false, std::memory_order_release);
-      if (state->rescanRequested.exchange(false, std::memory_order_acq_rel)) {
-        ProxyAudio::Tracer::FromTracer(context->Tracer)
+      stateCopy->isRunning.store(false, std::memory_order_release);
+      if (stateCopy->rescanRequested.exchange(false,
+                                               std::memory_order_acq_rel)) {
+        ProxyAudio::Tracer::FromTracer(contextCopy->Tracer)
             ->Message(ProxyAudio::Tracer::Info,
                       "DriverHandler:ScheduleDeviceReconciliation() "
                       "running coalesced device-list scan");
-        ScheduleDeviceReconciliation(context, plugin, state);
+        ScheduleDeviceReconciliation(contextCopy, pluginCopy, stateCopy);
       }
     });
   }
@@ -368,17 +406,37 @@ class DriverHandler : public aspl::DriverRequestHandler {
       }
 
       if (!proxyTargetDevicesToAdd.empty()) {
-        // Dispatch creation of proxy devices one per thread in case any block.
+        // CoreAudio property calls made while constructing a proxy can stall
+        // indefinitely for a device that is still enumerated but unresponsive.
+        // Do not use std::async here: destroying its future can wait for the
+        // worker, undoing any timeout in the caller.
         std::vector<std::future<std::shared_ptr<ProxyAudio::ProxyDevice>>>
             proxyDevicesFutures;
         for (auto deviceID : proxyTargetDevicesToAdd) {
-          proxyDevicesFutures.push_back(
-              std::async(std::launch::async, ProxyAudio::ProxyDevice::Create,
-                         deviceID, context));
+          auto task = std::packaged_task<
+              std::shared_ptr<ProxyAudio::ProxyDevice>()>([deviceID, context]() {
+            return ProxyAudio::ProxyDevice::Create(deviceID, context);
+          });
+          proxyDevicesFutures.push_back(task.get_future());
+          std::thread(std::move(task)).detach();
         }
 
-        for (auto& future : proxyDevicesFutures) {
+        const auto creationDeadline =
+            std::chrono::steady_clock::now() + DeviceCreationTimeout;
+        for (size_t index = 0; index < proxyDevicesFutures.size(); ++index) {
+          auto& future = proxyDevicesFutures[index];
           try {
+            if (future.wait_until(creationDeadline) !=
+                std::future_status::ready) {
+              tracer->Message(
+                  ProxyAudio::Tracer::Warn,
+                  "DriverHandler:AddDevices(): Timed out creating proxy for "
+                  "device %u after %lld seconds; skipping it for this scan",
+                  proxyTargetDevicesToAdd[index],
+                  static_cast<long long>(DeviceCreationTimeout.count()));
+              continue;
+            }
+
             auto proxyDevice = future.get();
             if (proxyDevice) {
               plugin->AddDevice(std::move(proxyDevice), false);
@@ -451,10 +509,10 @@ class DriverHandler : public aspl::DriverRequestHandler {
   std::shared_ptr<aspl::Plugin> plugin_;
   std::shared_ptr<aspl::Storage> storage_;
   std::shared_ptr<DriverStatus> driverStatus_;
+  std::shared_ptr<SystemDeviceListenerState> listenerState_ =
+      std::make_shared<SystemDeviceListenerState>();
   std::shared_ptr<DeviceReconciliationState> reconciliationState_ =
       std::make_shared<DeviceReconciliationState>();
-  std::unique_ptr<ProxyAudio::PropertyChangedNotifier>
-      onSystemAudioDevicesChanged_;
 };
 
 std::shared_ptr<aspl::Driver> CreateProxyAudioDriver() {

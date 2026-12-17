@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <sys/syslog.h>
+#include <os/log.h>
 
 #include <aspl/Tracer.hpp>
 #include <cstdarg>
@@ -58,7 +58,10 @@ struct Tracer : public aspl::Tracer {
   explicit Tracer(Mode mode = Mode::Syslog,
                   Style style = Style::Hierarchical,
                   Level level = Info)
-      : aspl::Tracer(mode, style), mode_(mode), level_(level) {
+      : aspl::Tracer(mode, style),
+        mode_(mode),
+        level_(level),
+        log_(os_log_create("com.TapTurtle.ProxyAudio", "driver")) {
     pthread_key_create(&threadKey_, DestroyThreadLocalState);
   }
 
@@ -104,9 +107,31 @@ struct Tracer : public aspl::Tracer {
           fprintf(stderr, "[PA] %s\n", message);
           return;
 
-        case Mode::Syslog:
-          syslog(LOG_NOTICE, "[PA] [tid:%lu] %s", GetThreadID(), message);
+        case Mode::Syslog: {
+          os_log_type_t logType = OS_LOG_TYPE_DEFAULT;
+          const char* levelName = "INFO";
+          switch (level) {
+            case Debug:
+              logType = OS_LOG_TYPE_DEBUG;
+              levelName = "DEBUG";
+              break;
+            case Info:
+              logType = OS_LOG_TYPE_INFO;
+              levelName = "INFO";
+              break;
+            case Warn:
+              logType = OS_LOG_TYPE_DEFAULT;
+              levelName = "WARN";
+              break;
+            case Error:
+              logType = OS_LOG_TYPE_ERROR;
+              levelName = "ERROR";
+              break;
+          }
+          os_log_with_type(log_, logType, "[PA] [%{public}s] [tid:%lu] %{public}s",
+                           levelName, GetThreadID(), message);
           return;
+        }
 
         case Mode::Custom:
           return;
@@ -122,6 +147,9 @@ struct Tracer : public aspl::Tracer {
  private:
   const Mode mode_;
   Level level_;
+  // Mode::Syslog enables libASPL operation tracing; this override routes it
+  // through Unified Logging instead of the legacy syslog API.
+  os_log_t log_;
   pthread_key_t threadKey_;
 };
 

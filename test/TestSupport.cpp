@@ -604,18 +604,21 @@ AudioServerPlugInHostRef FakePluginHost::Ref() {
 }
 
 size_t FakePluginHost::NotificationCount() const {
+  std::lock_guard lock(notificationsMutex_);
   return notifications_.size();
 }
 
 size_t FakePluginHost::NotificationCount(AudioObjectID objectID) const {
+  std::lock_guard lock(notificationsMutex_);
   return std::count_if(notifications_.begin(), notifications_.end(),
                        [&](const Notification& notification) {
                          return notification.objectID == objectID;
                        });
 }
 
-const std::vector<FakePluginHost::Notification>&
+std::vector<FakePluginHost::Notification>
 FakePluginHost::Notifications() const {
+  std::lock_guard lock(notificationsMutex_);
   return notifications_;
 }
 
@@ -647,7 +650,10 @@ OSStatus FakePluginHost::PropertiesChanged(
     AudioObjectID objectID,
     UInt32 addressCount,
     const AudioObjectPropertyAddress* addresses) {
-  Active().notifications_.push_back(
+  // Multiple device construction workers can publish at the same time.
+  auto& pluginHost = Active();
+  std::lock_guard lock(pluginHost.notificationsMutex_);
+  pluginHost.notifications_.push_back(
       {objectID, {addresses, addresses + addressCount}});
   return noErr;
 }
@@ -931,6 +937,10 @@ namespace ProxyAudio {
 
 UInt64 CurrentHostTime() {
   return Test::gHostTime.load();
+}
+
+void DispatchAsync(dispatch_queue_t queue, dispatch_block_t block) {
+  Test::ManualDispatch::Active().Enqueue(block, false);
 }
 
 void DispatchAsync(dispatch_block_t block) {

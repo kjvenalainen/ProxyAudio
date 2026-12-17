@@ -40,6 +40,7 @@ static constexpr AudioObjectPropertyAddress StreamFormatAddress = {
 // target device on creation.
 class ProxyStream : public ProxyObject<ProxyStream> {
   friend struct ProxyObject<ProxyStream>;
+  friend class ProxyDevice;
 
  protected:
   static aspl::StreamParameters GetParameters(
@@ -53,11 +54,9 @@ class ProxyStream : public ProxyObject<ProxyStream> {
 
   virtual ~ProxyStream() = default;
 
-  // Refresh the cached stream format and latency from the target. This is
-  // called while HAL has stopped I/O for a device configuration change.
-  OSStatus RefreshFromTarget();
-
- protected:
+ private:
+  // Apply a validated snapshot while HAL has stopped I/O.
+  OSStatus ApplyParameters(const aspl::StreamParameters& parameters);
 };
 
 }  // namespace ProxyAudio

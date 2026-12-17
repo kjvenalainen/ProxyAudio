@@ -7,14 +7,25 @@
 #include <MacTypes.h>
 
 #include <aspl/Context.hpp>
+#include <atomic>
+#include <chrono>
 #include <memory>
 
 #include "AudioObjectUtils.hpp"
 #include "CFUtils.hpp"
+#include "Dispatch.hpp"
 #include "Error.hpp"
 #include "Tracer.hpp"
 
 namespace ProxyAudio {
+
+constexpr auto TargetPropertyTimeout = std::chrono::milliseconds(500);
+
+class TargetOperationInFlightError : public std::runtime_error {
+ public:
+  TargetOperationInFlightError()
+      : std::runtime_error("Target property operation is still in flight") {}
+};
 
 // ProxyProperty allows for the cloning of a specific property from a target
 // object. The class will store the current value of the property in a local
@@ -77,8 +88,12 @@ class ProxyProperty {
   // Get the current value of the property from the target object.
   const ValueType GetValue() const {
     try {
-      const auto value =
-          GetPropertyData<ValueType>(targetObjectID_, address_, {});
+      const auto targetObjectID = targetObjectID_;
+      const auto address = address_;
+      const auto value = RunTargetOperation(
+          [targetObjectID, address]() {
+            return GetPropertyData<ValueType>(targetObjectID, address, {});
+          });
 
       ProxyAudio::Tracer::FromTracer(context_->Tracer)
           ->Message(ProxyAudio::Tracer::Info,
@@ -86,6 +101,13 @@ class ProxyProperty {
                     ToString(address_).c_str(), ToString(value).c_str());
 
       return value;
+    } catch (const TargetOperationInFlightError& e) {
+      ProxyAudio::Tracer::FromTracer(context_->Tracer)
+          ->Message(ProxyAudio::Tracer::Warn,
+                    "ProxyProperty:GetValue() Target property query skipped: "
+                    "%s",
+                    e.what());
+      throw OSStatusError(kAudioHardwareNotReadyError, address_);
     } catch (const OSStatusError& e) {
       ProxyAudio::Tracer::FromTracer(context_->Tracer)
           ->Message(ProxyAudio::Tracer::Error,
@@ -93,6 +115,13 @@ class ProxyProperty {
                     e.what());
 
       throw e;
+    } catch (const std::exception& e) {
+      ProxyAudio::Tracer::FromTracer(context_->Tracer)
+          ->Message(ProxyAudio::Tracer::Error,
+                    "ProxyProperty:GetValue() Target property query failed: "
+                    "%s",
+                    e.what());
+      throw OSStatusError(kAudioHardwareNotReadyError, address_);
     }
   }
 
@@ -100,11 +129,17 @@ class ProxyProperty {
   // the setter.
   void SetValue(const ValueType& value) {
     try {
-      SetPropertyData(targetObjectID_, address_, {},
-                      {
-                          .ptr = &value,
-                          .size = sizeof(ValueType),
-                      });
+      const auto targetObjectID = targetObjectID_;
+      const auto address = address_;
+      RunTargetOperation(
+          [targetObjectID, address, value]() {
+            SetPropertyData(targetObjectID, address, {},
+                            {
+                                .ptr = &value,
+                                .size = sizeof(ValueType),
+                            });
+            return true;
+          });
 
       ProxyAudio::Tracer::FromTracer(context_->Tracer)
           ->Message(ProxyAudio::Tracer::Info,
@@ -117,10 +152,38 @@ class ProxyProperty {
                     e.what());
 
       throw e;
+    } catch (const std::exception& e) {
+      ProxyAudio::Tracer::FromTracer(context_->Tracer)
+          ->Message(ProxyAudio::Tracer::Error,
+                    "ProxyProperty:SetValue() Target property write failed: "
+                    "%s",
+                    e.what());
+      throw OSStatusError(kAudioHardwareNotReadyError, address_);
     }
   }
 
  protected:
+  template <typename Function>
+  auto RunTargetOperation(Function&& function) const
+      -> std::invoke_result_t<Function> {
+    if (targetOperationInFlight_->exchange(true, std::memory_order_acq_rel)) {
+      throw TargetOperationInFlightError();
+    }
+
+    const auto inFlight = targetOperationInFlight_;
+    return RunWithTimeout(
+        [inFlight, function = std::forward<Function>(function)]() mutable {
+          struct CompletionGuard {
+            std::shared_ptr<std::atomic<bool>> inFlight;
+            ~CompletionGuard() {
+              inFlight->store(false, std::memory_order_release);
+            }
+          } guard{inFlight};
+          return function();
+        },
+        TargetPropertyTimeout);
+  }
+
   static OSStatus OnPropertyChangedDispatch(
       AudioObjectID inObjectID,
       UInt32 inNumberAddresses,
@@ -136,6 +199,11 @@ class ProxyProperty {
     // failures must be contained and recorded here.
     try {
       property->OnPropertyChanged(inObjectID, inNumberAddresses, inAddresses);
+    } catch (const OSStatusError& e) {
+      property->LogCallbackFailure(
+          e.what(), e.GetStatus() == kAudioHardwareNotReadyError
+                        ? ProxyAudio::Tracer::Warn
+                        : ProxyAudio::Tracer::Error);
     } catch (const std::exception& e) {
       property->LogCallbackFailure(e.what());
     } catch (...) {
@@ -158,10 +226,13 @@ class ProxyProperty {
     }
   }
 
-  void LogCallbackFailure(const char* message) const noexcept {
+  void LogCallbackFailure(
+      const char* message,
+      ProxyAudio::Tracer::Level level = ProxyAudio::Tracer::Error) const
+      noexcept {
     try {
       ProxyAudio::Tracer::FromTracer(context_->Tracer)
-          ->Message(ProxyAudio::Tracer::Error,
+          ->Message(level,
                     "ProxyProperty:OnPropertyChanged() Failed to mirror %s: "
                     "%s",
                     ToString(address_).c_str(), message);
@@ -205,6 +276,8 @@ class ProxyProperty {
   const AudioObjectPropertyAddress address_;
   const SetterType setter_;
   const GetterType getter_;
+  const std::shared_ptr<std::atomic<bool>> targetOperationInFlight_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 // ProxyProperty, with internal storage of the value.

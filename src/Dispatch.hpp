@@ -5,7 +5,34 @@
 
 #include <dispatch/dispatch.h>
 
+#include <chrono>
+#include <future>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
 namespace ProxyAudio {
+
+// Run a potentially blocking system call without making its caller wait
+// indefinitely. The callable and its result live independently of the caller,
+// so timing out never leaves the worker writing into caller-owned memory.
+template <typename Function>
+auto RunWithTimeout(Function&& function, std::chrono::milliseconds timeout)
+    -> std::invoke_result_t<Function> {
+  using Result = std::invoke_result_t<Function>;
+  auto task = std::make_shared<std::packaged_task<Result()>>(
+      std::forward<Function>(function));
+  auto result = task->get_future();
+  std::thread([task]() { (*task)(); }).detach();
+
+  if (result.wait_for(timeout) != std::future_status::ready) {
+    throw std::runtime_error("CoreAudio operation timed out");
+  }
+
+  return result.get();
+}
 
 struct DispatchTime {
   static DispatchTime Now() {
@@ -42,6 +69,8 @@ struct DispatchTime {
  * concurrently with respect to other blocks submitted to that same queue.
  * Serial queues are processed concurrently with respect to each other.
  */
+void DispatchAsync(dispatch_queue_t queue, dispatch_block_t block);
+
 void DispatchAsync(dispatch_block_t block);
 
 /*!

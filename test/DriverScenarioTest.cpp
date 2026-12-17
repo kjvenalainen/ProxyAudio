@@ -137,8 +137,9 @@ TEST(HealthyBaselineScenarioTest, ReconcilesAndRunsTheSuppliedLogPattern) {
           scenario.DeviceID("speaker"), {4}, 1.0f);
       EXPECT_EQ(startup.buffers[0], std::vector<Float32>(4, 0.0f));
 
-      const std::vector<Float32> samples{0.1f, -0.1f, 0.2f, -0.2f,
+      std::vector<Float32> samples{0.1f, -0.1f, 0.2f, -0.2f,
                                          0.3f, -0.3f, 0.4f, -0.4f};
+      samples.resize(2048, 0.5f);
       proxy->OnWriteMixedOutput(
           proxy->GetStreamByIndex(aspl::Direction::Output, 0), 0, 0,
           samples.data(),
@@ -148,10 +149,11 @@ TEST(HealthyBaselineScenarioTest, ReconcilesAndRunsTheSuppliedLogPattern) {
       EXPECT_EQ(playback.buffers[0], (std::vector<Float32>{0.1f, -0.1f, 0.2f}));
       EXPECT_EQ(playback.buffers[1],
                 (std::vector<Float32>{-0.2f, 0.3f, -0.3f, 0.4f, -0.4f}));
-      EXPECT_GT(ProxyDeviceTestAccess::Underruns(*proxy), 0u);
+      EXPECT_EQ(ProxyDeviceTestAccess::Underruns(*proxy), 0u);
       EXPECT_EQ(ProxyDeviceTestAccess::OverrunSamples(*proxy), 0u);
 
       proxy->OnStopIO();
+      scenario.dispatch.DrainAll();
       const auto late = scenario.hardware.InvokeLastDestroyedIOProc(
           scenario.DeviceID("speaker"), {4}, 1.0f);
       EXPECT_EQ(late.buffers[0], std::vector<Float32>(4, 0.0f));

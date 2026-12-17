@@ -23,7 +23,7 @@ std::vector<AudioObjectID> EnumerateAudioOutputDevices(
     return devices;
   } catch (const OSStatusError& e) {
     ProxyAudio::Tracer::FromTracer(context->Tracer)
-        ->Message(ProxyAudio::Tracer::Info,
+        ->Message(ProxyAudio::Tracer::Error,
                   "EnumerateAudioOutputDevices:Failed to get devices: %s",
                   e.what());
 

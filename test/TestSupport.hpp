@@ -268,7 +268,7 @@ class FakePluginHost {
   AudioServerPlugInHostRef Ref();
   size_t NotificationCount() const;
   size_t NotificationCount(AudioObjectID objectID) const;
-  const std::vector<Notification>& Notifications() const;
+  std::vector<Notification> Notifications() const;
   const std::vector<std::pair<AudioObjectID, UInt64>>&
   ConfigurationRequests() const;
   void CompleteConfigurationRequests(
@@ -298,6 +298,7 @@ class FakePluginHost {
 
   static FakePluginHost* active_;
   AudioServerPlugInHostInterface interface_{};
+  mutable std::mutex notificationsMutex_;
   std::vector<Notification> notifications_;
   std::vector<std::pair<AudioObjectID, UInt64>> configurationRequests_;
   size_t completedConfigurationRequests_ = 0;

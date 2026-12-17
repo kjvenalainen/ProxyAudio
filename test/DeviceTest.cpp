@@ -186,6 +186,60 @@ TEST(ProxyDeviceTest, RebuildsStreamsOnlyWhenIdentityOrTopologyChanges) {
   EXPECT_EQ(replacement->GetLatency(), 31u);
 }
 
+TEST(ProxyDeviceTest, KeepsWorkingStreamsWhenReplacementCannotBeRead) {
+  ProxyAudioScenario scenario;
+  scenario.AddDevice("speaker");
+  auto proxy = scenario.CreateProxy("speaker");
+  ASSERT_NE(proxy, nullptr);
+  const auto original = proxy->GetStreamByIndex(aspl::Direction::Output, 0);
+  const auto volume = proxy->GetVolumeControlByIndex(kAudioObjectPropertyScopeOutput, 0);
+  scenario.hardware.SetVector<AudioObjectID>(
+      scenario.DeviceID("speaker"),
+      Address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput),
+      {900});
+
+  EXPECT_EQ(ProxyDeviceTestAccess::ApplyRate(*proxy, 44100),
+            kAudioDeviceUnsupportedFormatError);
+  EXPECT_DOUBLE_EQ(proxy->GetNominalSampleRate(), 48000);
+  EXPECT_DOUBLE_EQ(scenario.hardware.Value<Float64>(
+                       scenario.DeviceID("speaker"),
+                       Address(kAudioDevicePropertyNominalSampleRate)), 48000);
+  EXPECT_EQ(proxy->GetStreamCount(aspl::Direction::Output), 1u);
+  EXPECT_EQ(proxy->GetStreamByIndex(aspl::Direction::Output, 0), original);
+  EXPECT_EQ(proxy->GetVolumeControlByIndex(kAudioObjectPropertyScopeOutput, 0),
+            volume);
+}
+
+TEST(ProxyDeviceTest, RebuildsChangedStartingChannelDuringHostConfiguration) {
+  ProxyAudioScenario scenario;
+  scenario.AddDevice("speaker");
+  auto proxy = scenario.CreateProxy("speaker");
+  ASSERT_NE(proxy, nullptr);
+  const auto original = proxy->GetStreamByIndex(aspl::Direction::Output, 0);
+  auto plugin = std::make_shared<aspl::Plugin>(scenario.context);
+  plugin->AddDevice(proxy, false);
+  FakePluginHost host;
+  scenario.context->Host = host.Ref();
+  scenario.hardware.Set<UInt32>(scenario.StreamID("speaker"),
+                                Address(kAudioStreamPropertyStartingChannel), 3);
+  scenario.hardware.Set(scenario.StreamID("speaker"),
+                        Address(kAudioStreamPropertyVirtualFormat),
+                        Float32Format(44100, 2));
+  ASSERT_EQ(proxy->SetNominalSampleRateAsync(44100), noErr);
+  EXPECT_EQ(proxy->GetStreamByIndex(aspl::Direction::Output, 0), original);
+  host.CompleteConfigurationRequests(plugin);
+  scenario.context->Host = nullptr;
+
+  ASSERT_EQ(proxy->GetStreamCount(aspl::Direction::Output), 1u);
+  auto replacement = proxy->GetStreamByIndex(aspl::Direction::Output, 0);
+  ASSERT_NE(replacement, nullptr);
+  EXPECT_NE(replacement, original);
+  EXPECT_EQ(replacement->GetStartingChannel(), 3u);
+  EXPECT_DOUBLE_EQ(replacement->GetPhysicalFormat().mSampleRate, 44100);
+  EXPECT_EQ(proxy->GetVolumeControlCount(kAudioObjectPropertyScopeOutput), 1u);
+  EXPECT_EQ(proxy->GetMuteControlCount(kAudioObjectPropertyScopeOutput), 1u);
+}
+
 TEST(ProxyDeviceTest, HandlesUnsupportedRatesRecursiveNotificationsAndRecovery) {
   ProxyAudioScenario scenario;
   scenario.AddDevice("speaker");

@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <CoreAudio/HostTime.h>
+#include <cmath>
 #include <algorithm>
 #include <numeric>
 #include <vector>
@@ -61,7 +63,9 @@ TEST(ProxyIOTest, HandlesCreateAndAsynchronousStartFailures) {
   scenario.hardware.FailNext(FakeAudioHardware::Operation::CreateIOProc,
                              kAudioHardwareUnspecifiedError,
                              scenario.DeviceID("speaker"));
-  EXPECT_EQ(proxy->OnStartIO(), kAudioHardwareUnspecifiedError);
+  ASSERT_EQ(proxy->OnStartIO(), noErr);
+  scenario.dispatch.DrainAll();
+  proxy->OnStopIO();
   EXPECT_FALSE(ProxyDeviceTestAccess::IsRunning(*proxy));
   EXPECT_EQ(ProxyDeviceTestAccess::RingCapacity(*proxy), 0u);
 
@@ -87,13 +91,12 @@ TEST(ProxyIOTest, HandlesCreateAndAsynchronousStartFailures) {
             1u);
 }
 
-TEST(ProxyIOTest, StopBeforeStartAndStaleFailureCannotCorruptNewSession) {
+TEST(ProxyIOTest, StopBeforeRegistrationCannotStartStaleSession) {
   ProxyAudioScenario scenario;
   scenario.AddDevice("speaker");
   auto proxy = scenario.CreateProxy("speaker");
   ASSERT_NE(proxy, nullptr);
 
-  scenario.hardware.QueueStartResult(kAudioHardwareNotRunningError);
   scenario.hardware.QueueStartResult(noErr);
   ASSERT_EQ(proxy->OnStartIO(), noErr);
   const auto firstGeneration = ProxyDeviceTestAccess::Generation(*proxy);
@@ -104,20 +107,21 @@ TEST(ProxyIOTest, StopBeforeStartAndStaleFailureCannotCorruptNewSession) {
 
   scenario.dispatch.DrainOne();
   EXPECT_TRUE(ProxyDeviceTestAccess::IsRunning(*proxy))
-      << "a failure from the destroyed session changed the new session";
+      << "a stale registration changed the new session";
   scenario.dispatch.DrainOne();
   EXPECT_TRUE(ProxyDeviceTestAccess::IsRunning(*proxy));
   proxy->OnStopIO();
+  scenario.dispatch.DrainAll();
 
   EXPECT_EQ(
       scenario.hardware.CallCount(FakeAudioHardware::Operation::CreateIOProc),
       2u);
   EXPECT_EQ(
       scenario.hardware.CallCount(FakeAudioHardware::Operation::StartIOProc),
-      2u);
+      1u);
   EXPECT_EQ(
       scenario.hardware.CallCount(FakeAudioHardware::Operation::StopIOProc),
-      2u);
+      1u);
   EXPECT_EQ(scenario.hardware.CallCount(
                 FakeAudioHardware::Operation::DestroyIOProc),
             2u);
@@ -129,7 +133,18 @@ TEST(ProxyIOTest, PreservesSamplesAcrossBuffersAndZeroFillsUnderruns) {
   auto proxy = scenario.CreateProxy("speaker");
   ASSERT_NE(proxy, nullptr);
   scenario.Start("speaker");
+  // Writes can precede target registration. A partial reserve must stay
+  // queued until a full reserve is available.
+  const std::vector<Float32> first(1024, 0.125f);
+  scenario.Write("speaker", first);
   scenario.dispatch.DrainAll();
+  const auto waiting = scenario.ReadTarget("speaker", {1024}, 1.0f);
+  EXPECT_EQ(waiting.buffers[0], std::vector<Float32>(1024, 0.0f));
+  EXPECT_EQ(ProxyDeviceTestAccess::RingCount(*proxy), first.size());
+  const std::vector<Float32> second(1024, -0.25f);
+  scenario.Write("speaker", second);
+  EXPECT_EQ(scenario.ReadTarget("speaker", {1024}).buffers[0], first);
+  EXPECT_EQ(scenario.ReadTarget("speaker", {1024}).buffers[0], second);
 
   const std::vector<Float32> samples{0.1f, 0.2f, 0.3f, 0.4f,
                                      0.5f, 0.6f, 0.7f, 0.8f};
@@ -149,6 +164,41 @@ TEST(ProxyIOTest, PreservesSamplesAcrossBuffersAndZeroFillsUnderruns) {
                                   0.0f}));
   EXPECT_EQ(ProxyDeviceTestAccess::Underruns(*proxy), 1u);
   scenario.Stop("speaker");
+  scenario.dispatch.DrainAll();
+}
+
+TEST(ProxyIOTest, AbsorbsLateWritesWithoutGapsAfterPreroll) {
+  ProxyAudioScenario scenario;
+  scenario.AddDevice("speaker");
+  auto proxy = scenario.CreateProxy("speaker");
+  ASSERT_NE(proxy, nullptr);
+  scenario.Start("speaker");
+  scenario.dispatch.DrainAll();
+
+  // Produce 512-frame blocks and consume 256-frame blocks. Delay every
+  // eighth write by a target cycle, including during the first second.
+  const auto writeBlock = [&](int block) {
+    scenario.Write("speaker", std::vector<Float32>(1024, block / 1024.0f));
+  };
+  writeBlock(1);
+  writeBlock(2);
+  for (int cycle = 0; cycle < 1200; ++cycle) {
+    SetFakeHostTime(std::llround(cycle * 256.0 * AudioGetHostClockFrequency() /
+                                 48000.0));
+    const auto output = scenario.ReadTarget("speaker", {512}, 0.0f);
+    ASSERT_EQ(output.buffers[0],
+              std::vector<Float32>(512, (cycle / 2 + 1) / 1024.0f))
+        << "cycle " << cycle;
+    if (cycle % 16 == 2) {
+      writeBlock(cycle / 2 + 2);
+    } else if (cycle % 2 == 1 && cycle % 16 != 1) {
+      writeBlock(cycle / 2 + 3);
+    }
+  }
+  EXPECT_EQ(ProxyDeviceTestAccess::Underruns(*proxy), 0u);
+  EXPECT_EQ(ProxyDeviceTestAccess::OverrunSamples(*proxy), 0u);
+  scenario.Stop("speaker");
+  scenario.dispatch.DrainAll();
 }
 
 TEST(ProxyIOTest, AccountsForOverrunsAndPeriodicCounters) {
@@ -158,6 +208,7 @@ TEST(ProxyIOTest, AccountsForOverrunsAndPeriodicCounters) {
   ASSERT_NE(proxy, nullptr);
   scenario.Start("speaker");
 
+  scenario.dispatch.DrainAll();
   const auto capacity = ProxyDeviceTestAccess::RingCapacity(*proxy);
   ASSERT_EQ(capacity, 8192u * 2u);
   std::vector<Float32> samples(capacity + 7, 0.5f);
@@ -175,6 +226,7 @@ TEST(ProxyIOTest, AccountsForOverrunsAndPeriodicCounters) {
   EXPECT_EQ(ProxyDeviceTestAccess::RingFillMinimum(*proxy), SIZE_MAX);
   EXPECT_EQ(ProxyDeviceTestAccess::RingFillMaximum(*proxy), 0u);
   scenario.Stop("speaker");
+  scenario.dispatch.DrainAll();
 }
 
 TEST(ProxyIOTest, AnchorsClockAdvancesPeriodsAndResetsEverySession) {
@@ -194,22 +246,35 @@ TEST(ProxyIOTest, AnchorsClockAdvancesPeriodsAndResetsEverySession) {
   EXPECT_EQ(hostTime, 100u);
   EXPECT_EQ(seed, 1u);
 
-  SetFakeHostTime(200);
-  ASSERT_EQ(scenario.ReadTarget("speaker", {2}).status, noErr);
-  ASSERT_EQ(proxy->GetZeroTimeStampImpl(0, &sampleTime, &hostTime, &seed),
-            noErr);
-  EXPECT_DOUBLE_EQ(sampleTime, 0);
-  EXPECT_EQ(hostTime, 200u);
+  const auto timeAt = [](UInt64 frame) -> UInt64 {
+    return 100 + std::llround(frame * AudioGetHostClockFrequency() / 48000.0);
+  };
+  SetFakeHostTime(timeAt(128));
+  ASSERT_EQ(proxy->GetZeroTimeStampImpl(0, &sampleTime, &hostTime, &seed), noErr);
+  EXPECT_EQ(hostTime, 100u);
+  scenario.dispatch.DrainAll();
 
-  SetFakeHostTime(300);
-  ASSERT_EQ(scenario.ReadTarget("speaker", {32766}).status, noErr);
-  ASSERT_EQ(proxy->GetZeroTimeStampImpl(0, &sampleTime, &hostTime, &seed),
-            noErr);
-  EXPECT_DOUBLE_EQ(sampleTime, 16384);
-  EXPECT_EQ(hostTime, 300u);
+  // Registration took 256 frames. The first callback starts at frame 256,
+  // and the callback at 16128 spans the first period boundary.
+  for (UInt64 frame = 256; frame < 16384; frame += 512) {
+    SetFakeHostTime(timeAt(frame));
+    ASSERT_EQ(scenario.ReadTarget("speaker", {1024}).status, noErr);
+    ASSERT_EQ(proxy->GetZeroTimeStampImpl(0, &sampleTime, &hostTime, &seed), noErr);
+    EXPECT_DOUBLE_EQ(sampleTime, 0);
+    EXPECT_EQ(hostTime, 100u);
+  }
   EXPECT_EQ(ProxyDeviceTestAccess::FramesRead(*proxy), 16384u);
+  for (UInt64 period = 1; period <= 4; ++period) {
+    const auto boundary = period * 16384;
+    SetFakeHostTime(timeAt(boundary + 256));
+    ASSERT_EQ(scenario.ReadTarget("speaker", {32768}).status, noErr);
+    ASSERT_EQ(proxy->GetZeroTimeStampImpl(0, &sampleTime, &hostTime, &seed), noErr);
+    EXPECT_DOUBLE_EQ(sampleTime, boundary);
+    EXPECT_NEAR(hostTime, timeAt(boundary), 1);
+  }
 
   scenario.Stop("speaker");
+  scenario.dispatch.DrainAll();
   EXPECT_EQ(ProxyDeviceTestAccess::FramesRead(*proxy), 0u);
   EXPECT_EQ(ProxyDeviceTestAccess::Underruns(*proxy), 0u);
   EXPECT_EQ(ProxyDeviceTestAccess::IOProcCalls(*proxy), 0u);
@@ -236,6 +301,7 @@ TEST(ProxyIOTest, LateCallbacksAfterShutdownAreSilentAndCleanupIsBalanced) {
   scenario.dispatch.DrainAll();
   scenario.Write("speaker", {0.5f, -0.5f, 0.25f, -0.25f});
   scenario.Stop("speaker");
+  scenario.dispatch.DrainAll();
 
   const auto late = scenario.hardware.InvokeLastDestroyedIOProc(
       scenario.DeviceID("speaker"), {4, 2}, 1.0f);

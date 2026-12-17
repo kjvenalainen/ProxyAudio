@@ -29,6 +29,18 @@
       }
     },
     {
+      "label": "Build App",
+      "type": "shell",
+      "command": "make",
+      "args": ["app"],
+      "group": "build",
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      }
+    },
+    {
       "label": "Run unit tests",
       "type": "shell",
       "command": "make",

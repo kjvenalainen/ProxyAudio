@@ -5,6 +5,10 @@
 
 namespace ProxyAudio {
 
+void DispatchAsync(dispatch_queue_t queue, dispatch_block_t block) {
+  dispatch_async(queue, block);
+}
+
 void DispatchAsync(dispatch_block_t block) {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), block);
 }

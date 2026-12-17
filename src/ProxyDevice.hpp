@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 #include "ProxyObject.hpp"
 #include "ProxyProperty.hpp"
@@ -110,23 +112,18 @@ class ProxyDevice : public ProxyObject<ProxyDevice>,
                                  Boolean* outWillDo,
                                  Boolean* outWillDoInPlace) override;
 
-  // End startup preroll after HAL completes its first proxy I/O cycle.
-  OSStatus EndIOOperationImpl(
-      UInt32 clientID,
-      UInt32 operationID,
-      UInt32 ioBufferFrameSize,
-      const AudioServerPlugInIOCycleInfo* ioCycleInfo) override;
-
  protected:
   // Adds all streams from the target device to the proxy device
   // as proxy streams.
   void AddProxyStreams();
 
+  void ReplaceProxyStreams(const std::vector<AudioObjectID>& outputStreams);
+
   // Remove all streams from the proxy device.
   void RemoveStreams();
 
-  // Refresh existing proxy stream formats from the target. Returns false if
-  // the target stream topology changed and the streams must be rebuilt.
+  // Refresh formats in place or replace a changed output topology.
+  // A failed target read must leave the existing streams installed.
   bool RefreshProxyStreams();
 
   // Applies a rate change while HAL has stopped I/O for a configuration
@@ -157,15 +154,20 @@ class ProxyDevice : public ProxyObject<ProxyDevice>,
   // Written by OnWriteMixedOutput (producer), read by TargetIOProc (consumer).
   std::unique_ptr<RingBuffer<Float32>> ringBuffer_;
 
+  // Protects short-lived state transitions only; never hold this across a
+  // CoreAudio call.
+  std::mutex targetIOLifecycleMutex_;
+  dispatch_queue_t targetIOLifecycleQueue_ = nullptr;
+
   // IOProc ID registered on the target device. Non-null while streaming.
   AudioDeviceIOProcID ioProcID_ = nullptr;
 
-  // Whether the target device IOProc is actively streaming. Checked by both
-  // the producer and consumer to gate ring buffer access.
+  // The ring accepts writes even while target registration is pending.
   std::atomic<bool> targetIORunning_{false};
 
-  // Target callbacks emit silence until the first proxy I/O cycle completes.
+  // Target callbacks emit silence until the ring has a startup reserve.
   std::atomic<bool> targetIOPreroll_{false};
+  std::atomic<bool> targetIOStopping_{false};
 
   // Identifies the active target-I/O session. A delayed AudioDeviceStart()
   // result from an old session must not change the state of a new one.
@@ -178,6 +180,10 @@ class ProxyDevice : public ProxyObject<ProxyDevice>,
 
   // The zero-timestamp of the device.
   std::atomic<ZeroTimestamp> zts_;
+
+  // Convert registration delay and partial periods to the session timeline.
+  Float64 ticksPerFrame_ = 0;
+  UInt64 firstCallbackFrame_ = 0;
 
   // Cumulative frames read since the start of streaming.
   std::atomic<UInt64> totalFramesRead_;

@@ -46,6 +46,20 @@ if [[ ! -f "$DRIVER_BUNDLE/Contents/Info.plist" ]]; then
     exit 1
 fi
 
+# An ad-hoc signature has no CMS blob. AMFI rejects this HAL driver when
+# coreaudiod launches its helper, which otherwise looks like a rapid crash loop.
+if ! codesign --verify --strict "$DRIVER_BUNDLE" >/dev/null 2>&1; then
+    echo "Error: Driver bundle has an invalid code signature: $DRIVER_BUNDLE"
+    exit 1
+fi
+SIGNATURE_INFO="$(codesign -dv --verbose=4 "$DRIVER_BUNDLE" 2>&1)"
+if grep -q 'Signature=adhoc' <<<"$SIGNATURE_INFO" || \
+   ! grep -q '^Authority=' <<<"$SIGNATURE_INFO"; then
+    echo "Error: Driver bundle is not signed with a certificate-backed identity."
+    echo "Renew or install a valid Apple Development certificate, rebuild, and retry."
+    exit 1
+fi
+
 # Get the actual target directory that the symlink points to
 ACTUAL_TARGET=$(readlink "$LATEST_SYMLINK")
 FULL_TARGET_PATH="$BUILD_DIR/$ACTUAL_TARGET"

@@ -81,7 +81,13 @@ make uninstall
 
 ## Troubleshooting
 
-**No proxy device appears.** Confirm the bundle exists at `/Library/Audio/Plug-Ins/HAL/ProxyAudio.driver`, then wait briefly after installation or restart Core Audio. Inspect the system log with Console or `log stream` for messages from Core Audio and ProxyAudio.
+**No proxy device appears.** Confirm the bundle exists at `/Library/Audio/Plug-Ins/HAL/ProxyAudio.driver`, then wait briefly after installation or restart Core Audio. ProxyAudio writes driver and manager events to macOS Unified Logging under the `com.TapTurtle.ProxyAudio` subsystem. Retrieve recent history, including events from before the current session, with:
+
+```bash
+log show --last 7d --style compact --predicate 'subsystem == "com.TapTurtle.ProxyAudio"'
+```
+
+To watch new events while reproducing a problem, use `log stream --style compact --predicate 'subsystem == "com.TapTurtle.ProxyAudio"'`. The log records severity, timestamps, process/thread metadata, device decisions, stream health counters, and manager operation failures. macOS controls how much history is retained; export relevant output with `log show` when preserving a report.
 
 **Audio drops out or has unexpected latency.** Check that the physical target device is working without ProxyAudio and reduce system load. The proxy ring buffer trades additional latency for decoupling of the virtual and physical device I/O cycles.
 

@@ -41,7 +41,7 @@ aspl::VolumeControlParameters ProxyVolumeControl::GetParameters(
     return parameters;
   } catch (const OSStatusError& e) {
     ProxyAudio::Tracer::FromTracer(context->Tracer)
-        ->Message(ProxyAudio::Tracer::Info,
+        ->Message(ProxyAudio::Tracer::Error,
                   "ProxyVolumeControl:GetParameters() Failed to get target "
                   "parameters: "
                   "%s",
